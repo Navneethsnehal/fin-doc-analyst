@@ -145,9 +145,11 @@ SYNONYMS: dict[str, set[str]] = {
 }
 
 _TOKEN = re.compile(r"\d+(?:\.\d+)?|[a-z]+")
-# Comma groups must be tried before a bare digit run. Otherwise "$1,500"
-# stops at the comma, and "$1500" stops after three digits ($150).
-MONEY_RE = re.compile(r"\$(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d{2}))?")
+# Grouped thousands must be tried before a bare digit run. Otherwise "$1,500"
+# stops at the comma, and a space-grouped "$1 500" used to stop at "$1".
+_SPACE = set(" \t\u00a0\u202f\u2009")
+_MINUS = set("-−–")
+_DOLLARS_RE = re.compile(r"\d{1,3}(?:(?:,|[ \u00a0\u202f\u2009])\d{3})+|\d+")
 
 
 def stem(token: str) -> str:
@@ -197,14 +199,93 @@ def sentences(text: str) -> list[str]:
     return [part.strip() for part in parts if part.strip()]
 
 
-def extract_money(text: str) -> list[str]:
-    """Return currency amounts as normalized decimal strings (no thousands separators)."""
-    found: list[str] = []
-    for match in MONEY_RE.finditer(text):
-        dollars = match.group(1).replace(",", "")
-        cents = match.group(2) or "00"
-        found.append(f"{int(dollars)}.{cents}")
+def _skip_left(text: str, index: int) -> int:
+    while index > 0 and text[index - 1] in _SPACE:
+        index -= 1
+    return index
+
+
+def _skip_right(text: str, index: int) -> int:
+    while index < len(text) and text[index] in _SPACE:
+        index += 1
+    return index
+
+
+def _money_at(text: str, dollar: int) -> tuple[int, int, str] | None:
+    """Parse the currency amount that uses the `$` at `dollar`.
+
+    Parentheses and a minus glued to the amount are negative. A minus sitting
+    between two amounts (`$12.00 - $5.00`) is not a sign. Thousands may be
+    grouped with commas or spaces, and PDF text may put a space after `$`.
+    """
+    n = len(text)
+    cursor = _skip_right(text, dollar + 1)
+    inner_minus = False
+    if cursor < n and text[cursor] in _MINUS:
+        inner_minus = True
+        cursor = _skip_right(text, cursor + 1)
+    number = _DOLLARS_RE.match(text, cursor)
+    if number is None:
+        return None
+    end = number.end()
+    cents = "00"
+    if end + 2 < n and text[end] == "." and text[end + 1 : end + 3].isdigit():
+        cents = text[end + 1 : end + 3]
+        end += 3
+    trail_minus = False
+    if end < n and text[end] in _MINUS and (end + 1 >= n or text[end + 1] != "$"):
+        trail_minus = True
+        end += 1
+
+    start = dollar
+    lead_minus = False
+    left = _skip_left(text, dollar)
+    if left > 0 and text[left - 1] in _MINUS:
+        before = _skip_left(text, left - 1)
+        prev = text[before - 1] if before > 0 else ""
+        if not (prev.isdigit() or prev == "."):
+            lead_minus = True
+            start = left - 1
+
+    wrapped = False
+    paren = _skip_left(text, start)
+    if paren > 0 and text[paren - 1] == "(":
+        close = _skip_right(text, end)
+        if close < n and text[close] == ")":
+            wrapped = True
+            start = paren - 1
+            end = close + 1
+
+    digits = re.sub(r"[^\d]", "", number.group(0))
+    negative = wrapped or lead_minus or inner_minus or trail_minus
+    if negative and not (int(digits) == 0 and cents == "00"):
+        amount = f"-{int(digits)}.{cents}"
+    else:
+        amount = f"{int(digits)}.{cents}"
+    return start, end, amount
+
+
+def find_money(text: str) -> list[tuple[int, int, str]]:
+    """Currency spans as `(start, end, signed decimal)`.
+
+    `"$1,500.00"`, `"$1 500.00"`, and `"$ 1,500.00"` are `1500.00`.
+    `"($50.00)"`, `"-$50.00"`, `"$-50.00"`, and `"$50.00-"` are `-50.00`.
+    """
+    found: list[tuple[int, int, str]] = []
+    for marker in re.finditer(r"\$", text):
+        parsed = _money_at(text, marker.start())
+        if parsed is None:
+            continue
+        start, end, amount = parsed
+        if found and start < found[-1][1]:
+            continue
+        found.append((start, end, amount))
     return found
+
+
+def extract_money(text: str) -> list[str]:
+    """Return currency amounts as signed decimal strings, without group separators."""
+    return [amount for _start, _end, amount in find_money(text)]
 
 
 def contains_fact(text: str, fact: str) -> bool:

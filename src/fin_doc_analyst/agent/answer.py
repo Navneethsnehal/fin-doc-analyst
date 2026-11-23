@@ -7,13 +7,11 @@ import re
 from fin_doc_analyst.agent.tools import amortized_payment, sum_currency
 from fin_doc_analyst.schemas import Citation
 from fin_doc_analyst.textutil import (
-    MONEY_RE,
-    expand,
     extract_money,
+    find_money,
     overlap_score,
     query_tokens,
     sentences,
-    tokenize,
 )
 
 _DATE = re.compile(r"\b\d{2}/\d{2}/\d{4}\b")
@@ -180,10 +178,12 @@ def _amounts_for_total(question: str, chunks: list[dict[str, object]]) -> list[s
 def _sum_lines(question: str, chunks: list[dict[str, object]]) -> list[tuple[str, str]]:
     """(sentence, amount) pairs that belong in the sum.
 
-    Named lines are matched one-for-one. If any name is missing from the
-    documents, the whole sum is dropped so the tool cannot return a partial
-    or unrelated total. A question that does not name lines sums one category
-    (fees, deposits, withdrawals, or payments) and refuses when it names none.
+    A named line matches only a label with those words, so a longer similar
+    name is a different line. Every posted line with that label is included.
+    A descriptive clause is used only when no posting of that name is present.
+    If any requested name is missing, the whole sum is dropped. A question
+    that does not name lines sums one category (fees, deposits, withdrawals,
+    or payments) and refuses when it names none.
     """
     phrases = _named_sum_phrases(question)
     if phrases:
@@ -211,12 +211,44 @@ def _named_sum_phrases(question: str) -> list[str]:
     return phrases
 
 
-def _phrase_supported(phrase: str, sentence: str) -> bool:
-    tokens = query_tokens(phrase)
-    if not tokens:
-        return False
-    haystack = set(tokenize(sentence))
-    return all(expand([token]) & haystack for token in tokens)
+def _label_tokens(text: str) -> list[str]:
+    """Content words of a line label, in order. Dates and amounts are dropped."""
+    return [token for token in query_tokens(text) if token.isalpha()]
+
+
+def _amount_for_label(sentence: str, phrase: str) -> str | None:
+    """Amount whose preceding words are exactly this line name.
+
+    "overdraft fee" matches "Overdraft fee $35.00" and "An overdraft fee of
+    $35.00 ...". It does not match "Overdraft protection fee $15.00": that
+    label has an extra word, so it is a different line.
+    """
+    wanted = _label_tokens(phrase)
+    if not wanted:
+        return None
+    previous = 0
+    for start, end, amount in find_money(sentence):
+        if _label_tokens(sentence[previous:start]) == wanted:
+            return amount
+        previous = end
+    return None
+
+
+def _is_posted_line(sentence: str, phrase: str) -> bool:
+    """True when the sentence is a posting rather than a fee schedule.
+
+    A date marks a posting. So does a line that is only the name and the
+    amount. A clause keeps explaining after the figure.
+    """
+    if _DATE.search(sentence):
+        return True
+    wanted = _label_tokens(phrase)
+    previous = 0
+    for start, end, _amount in find_money(sentence):
+        if _label_tokens(sentence[previous:start]) == wanted:
+            return not _label_tokens(sentence[end:])
+        previous = end
+    return False
 
 
 def _lines_for_phrases(
@@ -235,54 +267,44 @@ def _lines_for_phrases(
     chosen: list[tuple[str, str]] = []
     used: set[str] = set()
     for phrase in phrases:
-        best_sentence: str | None = None
-        best_rank: tuple[int, int, int] | None = None
-        for index, sentence in enumerate(catalog):
-            if sentence in used or not _phrase_supported(phrase, sentence):
+        hits: list[tuple[str, str]] = []
+        for sentence in catalog:
+            if sentence in used:
                 continue
-            # A dated posting is the amount that hit the account. A clause that
-            # also states a balance threshold is the fallback, not a second hit.
-            rank = (
-                1 if _DATE.search(sentence) else 0,
-                -len(extract_money(sentence)),
-                -index,
-            )
-            if best_rank is None or rank > best_rank:
-                best_rank = rank
-                best_sentence = sentence
-        if best_sentence is None:
+            amount = _amount_for_label(sentence, phrase)
+            if amount is None:
+                continue
+            hits.append((sentence, amount))
+        if not hits:
             return []
-        amount = _amount_near_phrase(best_sentence, phrase)
-        if amount is None:
-            return []
-        used.add(best_sentence)
-        chosen.append((best_sentence, amount))
+        # Postings are the figures that hit the account. A clause that restates
+        # the same name is the fallback, not a second hit. Every posting with
+        # this label counts: two payroll deposits are both added.
+        posted = [hit for hit in hits if _is_posted_line(hit[0], phrase)]
+        for sentence, amount in posted or hits:
+            used.add(sentence)
+            chosen.append((sentence, amount))
     return chosen
 
 
 def _amount_near_phrase(sentence: str, phrase: str) -> str | None:
-    """The figure that belongs to this line.
+    """The figure that belongs to this category line.
 
     Fee clauses often mention a second number, the balance that triggers the
-    fee. The amount next to the fee name is the one that goes into the total.
+    fee. The amount next to the category word is the one that goes into the total.
     """
-    found = extract_money(sentence)
+    found = find_money(sentence)
     if not found:
         return None
     if len(found) == 1:
-        return found[0]
-    matches = list(MONEY_RE.finditer(sentence))
-    if not matches:
-        return found[0]
+        return found[0][2]
     anchors = query_tokens(phrase)
     anchor = anchors[-1] if anchors else ""
     origin = sentence.lower().rfind(anchor) if anchor else 0
     if origin < 0:
         origin = 0
-    chosen = min(matches, key=lambda match: (abs(match.start() - origin), match.start()))
-    dollars = chosen.group(1).replace(",", "")
-    cents = chosen.group(2) or "00"
-    return f"{int(dollars)}.{cents}"
+    _start, _end, amount = min(found, key=lambda hit: (abs(hit[0] - origin), hit[0]))
+    return amount
 
 
 # First match wins, so "fee" is tested before "payment" ("fee" does not contain "payment").
@@ -369,6 +391,14 @@ def _source_sentences(question: str, chunks: list[dict[str, object]]) -> set[str
     return {sentence for sentence, _amount in _sum_lines(question, chunks)}
 
 
+def _format_usd(amount: object) -> str:
+    """Render a signed decimal with the minus in front of the dollar sign."""
+    text = str(amount)
+    if text.startswith("-"):
+        return f"-${text[1:]}"
+    return f"${text}"
+
+
 def compose_tool_answer(
     question: str, chunks: list[dict[str, object]], tool_results: list[dict[str, object]]
 ) -> tuple[str, list[Citation], bool]:
@@ -382,8 +412,10 @@ def compose_tool_answer(
         if not isinstance(output, dict):
             continue
         if tool["name"] == "sum_currency":
-            rendered = ", ".join(f"${amount}" for amount in output["amounts"])
-            lines.append(f"Calculated total is ${output['total']} using amounts {rendered}.")
+            rendered = ", ".join(_format_usd(amount) for amount in output["amounts"])
+            lines.append(
+                f"Calculated total is {_format_usd(output['total'])} using amounts {rendered}."
+            )
         elif tool["name"] == "amortized_payment":
             lines.append(
                 "Calculated monthly payment is "

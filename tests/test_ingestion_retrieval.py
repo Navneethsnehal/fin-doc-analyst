@@ -41,6 +41,24 @@ def test_extract_money_keeps_thousands_without_commas() -> None:
     assert extract_money("no dollar sign 1500") == []
 
 
+def test_extract_money_keeps_sign_and_group_separators() -> None:
+    """Parentheses and a glued minus subtract. Spaces are thousands separators,
+    including the space PDF extraction inserts after $."""
+    assert extract_money("($1,500.00)") == ["-1500.00"]
+    assert extract_money("($50)") == ["-50.00"]
+    assert extract_money("-$35.00") == ["-35.00"]
+    assert extract_money("$-35.00") == ["-35.00"]
+    assert extract_money("$35.00-") == ["-35.00"]
+    assert extract_money("\u2212$8.00") == ["-8.00"]
+    assert extract_money("$ 1,500.00") == ["1500.00"]
+    assert extract_money("$1 500.00") == ["1500.00"]
+    assert extract_money("$1\u00a0500.00") == ["1500.00"]
+    assert extract_money("$1,234,567.89") == ["1234567.89"]
+    assert extract_money("(see $12.00)") == ["12.00"]
+    assert extract_money("$12.00 - $5.00") == ["12.00", "5.00"]
+    assert extract_money("fee of ($12.00) below $1,500.00") == ["-12.00", "1500.00"]
+
+
 def test_amortized_payment_rejects_a_non_positive_term() -> None:
     with pytest.raises(ValueError, match="months must be positive"):
         amortized_payment("100.00", "0.05", 0)

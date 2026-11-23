@@ -73,7 +73,7 @@ These notes describe the code in this repository. There is no ADR directory. Dec
 
 ## Bugs fixed
 
-1. **Thousands without a comma were truncated.** `extract_money("$1500")` and `extract_money("$1500.00")` returned `150.00`. `extract_money("$10000")` returned `100.00`. The pattern tried a 1–3 digit group before a bare digit run, so it stopped after three digits when there was no comma. `MONEY_RE` now requires a comma group for the grouped form and otherwise takes the full digit run. The same pattern is used when a sum picks the amount nearest a fee name.
+1. **Thousands without a comma were truncated.** `extract_money("$1500")` and `extract_money("$1500.00")` returned `150.00`. `extract_money("$10000")` returned `100.00`. The pattern tried a 1–3 digit group before a bare digit run, so it stopped after three digits when there was no comma. The parser requires a separator group for the grouped form and otherwise takes the full digit run. The same pattern is used when a sum picks the amount nearest a fee name.
 
 2. **A fee clause contributed its balance threshold, and a repeated sentence was summed twice.** On text that only had the fee clauses, `plan_tools("Calculate the total of the fees.")` returned `35.00`, `12.00`, and `1500.00`. The `$1,500.00` is the balance that triggers the maintenance fee. Two copies of the same sentences (what the 80-character chunk overlap can produce) returned `94.00`. Keyword sums now take one amount per sentence, the amount nearest the category word, and skip a sentence already counted.
 
@@ -95,13 +95,17 @@ These notes describe the code in this repository. There is no ADR directory. Dec
 
 11. **The upload limit was applied after the whole body was read, and the error text ignored the setting.** `POST /documents` called `file.read()` with no size, then `ingest_pdf` compared the length to `max_upload_bytes` and always said `10 MB`. The handler now reads `limit + 1` bytes. The error reports the configured limit. A 32-byte limit rejects a longer `%PDF` body with HTTP 400 and does not add a document.
 
+12. **A named total used the wrong line, dropped repeated lines, and ignored the sign.** On a statement that lists `Overdraft service fee $35.00` before `Service fee $10.00` and `Overdraft fee $4.00`, `Calculate the total of the service fee and the overdraft fee.` returned `39.00`. The shorter name matched any line that contained those words, and the earliest dated line won. `Calculate the total of the ATM withdrawal and the ATM withdrawal fee.` returned no tool call, because the withdrawal phrase consumed both lines. Two `Payroll deposit` lines (`$1,000.00` and `$ 500.00`) also returned no tool call: only the first line was kept, and a sum needs two amounts. `($50.00)`, `-$35.00`, and `$35.00-` were read as positive; `$-35.00` and `$ 1,500.00` were skipped; `$1 500.00` and `$1\u00a0500.00` became `$1.00`. A name now matches only the label with those words. Every posting with that label is added, and a fee-schedule sentence is used only when no posting of that name exists. Parentheses and a minus glued to the amount subtract. A space after `$`, or a space used as a thousands separator, stays part of the number. The service-fee example totals `14.00`. The two payroll deposits total `1500.00`. One `Payroll deposit $1,000.00` plus `Payroll deposit reversal ($50.00)` totals `950.00`.
+
 ## Tests added
 
-`pytest` collected 33 tests after these changes (18 before). Each bug above has a regression in this list. The eval script was re-run and still printed 1.000 on every metric, above the floors, and exited 0.
+`pytest` collected 35 tests (33 before the named-line sum fix). Each bug above has a regression in this list. The eval script was re-run and still printed 1.000 on every metric, above the floors, and exited 0.
 
 | Test | Why it is there |
 | --- | --- |
 | `test_extract_money_keeps_thousands_without_commas` | `$1500`, `$1500.00`, and `$10000` must keep every digit. Comma forms and `$42.17` stay the same. |
+| `test_extract_money_keeps_sign_and_group_separators` | `($1,500.00)`, `-$35.00`, `$-35.00`, and `$35.00-` are negative. `$ 1,500.00`, `$1 500.00`, and a no-break space keep the full number. `(see $12.00)` and `$12.00 - $5.00` stay positive. |
+| `test_named_sum_matches_exact_lines_and_signed_amounts` | Similar names stay apart (`service fee` is `10.00`, not the earlier `Overdraft service fee`). Repeated payroll deposits total `1500.00`. `($50.00)` and `$-12.50` subtract. A bare posting is not added twice with its fee clause. |
 | `test_uncommaed_thousands_are_summed_in_full` | A named sum of `$1500.00` and `$20.00` is `1520.00`, so the tool path uses the fixed regex. |
 | `test_fee_total_ignores_balance_threshold_and_duplicate_lines` | Clause-only fee text sums to `47.00`, not `1547.00`. A duplicated chunk does not double the total. |
 | `test_sum_currency_rounds_each_addend_half_up` | `1.005 + 1.005` and `1.015 + 1.015` display addends that equal the total. |

@@ -1,7 +1,7 @@
 import pytest
 from fastapi.testclient import TestClient
 
-from fin_doc_analyst.agent.answer import plan_tools
+from fin_doc_analyst.agent.answer import compose_tool_answer, plan_tools
 from fin_doc_analyst.agent.graph import build_graph
 from fin_doc_analyst.agent.nodes import _is_relevant, _llm_answer, build_nodes
 from fin_doc_analyst.agent.risk import scan_risks
@@ -162,6 +162,134 @@ def test_unnamed_total_does_not_sum_the_whole_statement() -> None:
     ]
     assert plan_tools("Calculate the total.", chunks) == []
     assert plan_tools("Calculate the total of the amounts.", chunks) == []
+
+
+def test_named_sum_matches_exact_lines_and_signed_amounts() -> None:
+    """A shorter name must not take a longer one, every copy of a label counts,
+    and parentheses or a minus sign subtract."""
+    chunks = [
+        {
+            "chunk_id": "c1",
+            "doc_id": "d1",
+            "doc_name": "statement.pdf",
+            "page": 1,
+            "section": "Transactions",
+            "text": "\n".join(
+                [
+                    "09/01/2026 Overdraft service fee $35.00",
+                    "09/02/2026 Overdraft protection fee $15.00",
+                    "09/03/2026 Overdraft fee $4.00",
+                    "09/04/2026 Service fee $10.00",
+                    "09/05/2026 Wire fee $1 500.00",
+                    "09/06/2026 ATM withdrawal fee $3.00",
+                    "09/07/2026 ATM withdrawal $200.00",
+                    "09/10/2026 Payroll deposit $1,000.00",
+                    "09/15/2026 Payroll deposit $ 500.00",
+                    "09/18/2026 Payroll deposit reversal ($50.00)",
+                    "09/20/2026 Courtesy credit $-12.50",
+                ]
+            ),
+        }
+    ]
+    stolen = plan_tools(
+        "Calculate the total of the service fee and the overdraft fee.",
+        chunks,
+    )
+    assert stolen[0]["output"]["amounts"] == ["10.00", "4.00"]
+    assert stolen[0]["output"]["total"] == "14.00"
+
+    distinct = plan_tools(
+        "Calculate the total of the overdraft fee and the wire fee.",
+        chunks,
+    )
+    assert distinct[0]["output"]["amounts"] == ["4.00", "1500.00"]
+    assert distinct[0]["output"]["total"] == "1504.00"
+
+    both_fees = plan_tools(
+        "Calculate the total of the service fee and the overdraft protection fee.",
+        chunks,
+    )
+    assert both_fees[0]["output"]["amounts"] == ["10.00", "15.00"]
+    assert both_fees[0]["output"]["total"] == "25.00"
+
+    atm = plan_tools(
+        "Calculate the total of the ATM withdrawal and the ATM withdrawal fee.",
+        chunks,
+    )
+    assert atm[0]["output"]["amounts"] == ["200.00", "3.00"]
+    assert atm[0]["output"]["total"] == "203.00"
+
+    payroll = plan_tools("Calculate the total of the payroll deposits.", chunks)
+    assert payroll[0]["output"]["amounts"] == ["1000.00", "500.00"]
+    assert payroll[0]["output"]["total"] == "1500.00"
+
+    signed = plan_tools(
+        "Calculate the total of the payroll deposit reversal and the courtesy credit.",
+        chunks,
+    )
+    assert signed[0]["output"]["amounts"] == ["-50.00", "-12.50"]
+    assert signed[0]["output"]["total"] == "-62.50"
+    text, _citations, refused = compose_tool_answer(
+        "Calculate the total of the payroll deposit reversal and the courtesy credit.",
+        chunks,
+        signed,
+    )
+    assert not refused
+    assert text.startswith("Calculated total is -$62.50 using amounts -$50.00, -$12.50.")
+
+    payments = plan_tools(
+        "Calculate the total of the payments.",
+        [
+            {
+                "section": "Withdrawals",
+                "text": "\n".join(
+                    [
+                        "09/04/2026 Rent payment ($1,850.00)",
+                        "09/12/2026 Auto loan payment $412.63",
+                    ]
+                ),
+            }
+        ],
+    )
+    assert payments[0]["output"]["amounts"] == ["-1850.00", "412.63"]
+    assert payments[0]["output"]["total"] == "-1437.37"
+
+    undated = plan_tools(
+        "Calculate the total of the overdraft fee and the service fee.",
+        [
+            {
+                "text": "\n".join(
+                    [
+                        "Overdraft fee $35.00",
+                        (
+                            "An overdraft fee of $35.00 is charged per item "
+                            "if the account is overdrawn."
+                        ),
+                        "Service fee $10.00",
+                        "A service fee of $10.00 is charged each month.",
+                    ]
+                )
+            }
+        ],
+    )
+    assert undated[0]["output"]["amounts"] == ["35.00", "10.00"]
+    assert undated[0]["output"]["total"] == "45.00"
+
+    reversal = plan_tools(
+        "Calculate the total of the payroll deposit and the payroll deposit reversal.",
+        [
+            {
+                "text": "\n".join(
+                    [
+                        "09/10/2026 Payroll deposit $1,000.00",
+                        "09/18/2026 Payroll deposit reversal ($50.00)",
+                    ]
+                )
+            }
+        ],
+    )
+    assert reversal[0]["output"]["amounts"] == ["1000.00", "-50.00"]
+    assert reversal[0]["output"]["total"] == "950.00"
 
 
 def test_uncommaed_thousands_are_summed_in_full() -> None:
