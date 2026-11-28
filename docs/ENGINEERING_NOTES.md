@@ -12,7 +12,7 @@ These notes describe the code in this repository. There is no ADR directory. Dec
 | `src/fin_doc_analyst/textutil.py` | Tokenizer, light suffix stemmer, synonym expansion, sentence split, currency regex, and the overlap score used by grading and the fake provider. |
 | `src/fin_doc_analyst/logging_config.py` | structlog JSON logs. A processor runs `redact` on top-level string fields. |
 | `src/fin_doc_analyst/ingestion/pdf.py` | pypdf text extraction, one string per page, 1-based page numbers. Any pypdf failure becomes `PdfParseError`. |
-| `src/fin_doc_analyst/ingestion/chunker.py` | Splits each page at `Section:` headings, then into pieces of at most 700 characters with 80 characters of overlap. Chunks do not cross pages. |
+| `src/fin_doc_analyst/ingestion/chunker.py` | Splits each page at `Section:` headings, then into pieces of at most 700 characters. Multi-line text breaks on lines. The overlap repeats whole lines (budget 80 characters). A single line longer than the window splits on spaces. Chunks do not cross pages. |
 | `src/fin_doc_analyst/ingestion/pipeline.py` | Builds a `doc_id` from the filename and returns `DocumentInfo` plus chunks. `synthetic` is set true here for every file this function ingests. |
 | `src/fin_doc_analyst/retrieval/embeddings.py` | `HashEmbedder` (default), `OpenAIEmbedder`, `OllamaEmbedder`. Query and document vectors are the same function for the hash and Ollama embedders. |
 | `src/fin_doc_analyst/retrieval/hybrid.py` | BM25 plus dense scores, reciprocal rank fusion (`k = 60`), then a lexical rerank. The rerank keeps items at least 0.55 times the best score, capped by the requested `k`. |
@@ -29,12 +29,12 @@ These notes describe the code in this repository. There is no ADR directory. Dec
 | `src/fin_doc_analyst/llm/factory.py` | Builds one of the four clients from settings. |
 | `src/fin_doc_analyst/guardrails/injection.py` | Fixed regular expressions (ignore-previous-instructions, admin mode, reply with APPROVED, and the others in `INJECTION_PATTERNS`). `neutralize` replaces matches with `[filtered-instruction]`. |
 | `src/fin_doc_analyst/guardrails/pii.py` | Replaces dashed SSNs, labeled SSNs, labeled account and routing numbers (digits may contain spaces or hyphens), and unlabeled 10–17 digit runs. |
-| `src/fin_doc_analyst/guardrails/grounding.py` | An answer is grounded when every number in the body is in the context or tool JSON, and the remaining token overlap is at least 0.72. Lines that start with `Source:` are ignored. |
+| `src/fin_doc_analyst/guardrails/grounding.py` | An answer is grounded when every number in the body is in the context or tool JSON, currency amounts match including the sign, and the remaining token overlap is at least 0.72. Lines that start with `Source:` are ignored. `($50.00)` does not support `$50.00`. |
 | `src/fin_doc_analyst/agent/state.py` | `AgentState` and the refusal strings. |
 | `src/fin_doc_analyst/agent/tools.py` | `sum_currency` and `amortized_payment`. Both quantize with `ROUND_HALF_UP` to cents. |
 | `src/fin_doc_analyst/agent/answer.py` | Extractive answers for the fake provider, citation formatting, and the rules that choose tool arguments from chunk text. |
 | `src/fin_doc_analyst/agent/risk.py` | Regex scan for variable rate, auto-renewal, exclusion, acceleration, prepayment, penalty, and fee. Skips the Deposits, Withdrawals, and Account Summary sections and dated posting lines. |
-| `src/fin_doc_analyst/agent/nodes.py` | The graph nodes. Fact answers for a non-fake provider go through `ANSWER_SYSTEM`. Grading for a non-fake provider goes through `GRADE_SYSTEM`. |
+| `src/fin_doc_analyst/agent/nodes.py` | The graph nodes. `retrieve` uses `Settings.retrieval_k` (default 4). A risk route asks for two more. Fact answers for a non-fake provider go through `ANSWER_SYSTEM`. Grading for a non-fake provider goes through `GRADE_SYSTEM`. A grader exception drops that chunk. |
 | `src/fin_doc_analyst/agent/graph.py` | Wires the nodes. `compute` and `risk` run even when `grade` kept nothing. `ground` routes an ungrounded draft to `refuse`. |
 | `src/fin_doc_analyst/agent/service.py` | Loads samples and uploads, invokes the graph, redacts the result. Strips retrieved text from the response unless `include_context` is set. |
 | `src/fin_doc_analyst/api/app.py` | FastAPI routes. The module-level `app` builds a service on startup if one was not injected. |
@@ -51,7 +51,7 @@ These notes describe the code in this repository. There is no ADR directory. Dec
 
 ## Decisions and tradeoffs
 
-**Page-bounded chunks.** `chunk_pages` never joins two pages. The page on a citation is the page index from pypdf. The cost is that a sentence near the edge of a 700-character window is repeated in the next window (overlap 80). Sums dedupe identical sentences. Retrieval can still return both copies; the rerank may keep only one.
+**Page-bounded chunks.** `chunk_pages` never joins two pages. The page on a citation is the page index from pypdf. A page longer than 700 characters breaks on line boundaries. The 80-character overlap repeats whole lines, so a posting is not cut in half. A single line longer than the window still splits on spaces. Sums dedupe identical sentences, and they also drop a line that is only a truncated prefix of a longer copy. Retrieval can still return both copies of an identical line; the rerank may keep only one.
 
 **Hybrid search without a cross-encoder.** BM25 is there for exact tokens such as fee names. The hash embedder is there so a paraphrase can still share buckets with a synonym-expanded query. Reciprocal rank fusion merges the two rankings. The rerank is a weighted lexical overlap plus the fused score (`0.62` lexical, `0.38` normalized fusion, `0.12` if every query token is in the passage). CI does not download a model. Paraphrases outside `SYNONYMS` in `textutil.py` depend on token overlap.
 
@@ -65,7 +65,7 @@ These notes describe the code in this repository. There is no ADR directory. Dec
 
 **Redact on the way out.** `AnalystService.ask` redacts the answer, citation excerpts, and risk text. The log processor uses the same `redact` function on top-level strings. Nested dicts in a log event are not walked. Unlabeled numbers shorter than 10 digits are left alone unless a label such as `account` or `SSN` is next to them.
 
-**Grounding is a node.** After `answer` or `analyze_risk`, `is_grounded` checks numbers and token overlap. Failure routes to `refuse`, which replaces the draft with `UNGROUNDED` (the same sentence as `NOT_FOUND`). The `grounded` flag on that refusal is then set true, meaning the text returned to the user is the canned refusal. `refusal_reason` is `ungrounded`.
+**Grounding is a node.** After `answer` or `analyze_risk`, `is_grounded` checks numbers, the sign of each currency amount, and token overlap. `($50.00)`, `-$50.00`, and a tool value of `-50.00` support each other. `$50.00` does not. Failure routes to `refuse`, which replaces the draft with `UNGROUNDED` (the same sentence as `NOT_FOUND`). The `grounded` flag on that refusal is then set true, meaning the text returned to the user is the canned refusal. `refusal_reason` is `ungrounded`.
 
 **Judge-free evals.** Faithfulness reuses `grounding_score`. Answer relevance and context precision/recall are substring checks of the hand-written facts and evidence (`contains_fact` lowercases and strips `$` and commas). Thresholds sit under the fake-provider run (`0.80`, `0.85`, `0.70`, `0.80`, and `1.00` for the safety and routing metrics). The fake run is not given room to miss a refusal.
 
@@ -73,7 +73,7 @@ These notes describe the code in this repository. There is no ADR directory. Dec
 
 ## Bugs fixed
 
-1. **Thousands without a comma were truncated.** `extract_money("$1500")` and `extract_money("$1500.00")` returned `150.00`. `extract_money("$10000")` returned `100.00`. The pattern tried a 1–3 digit group before a bare digit run, so it stopped after three digits when there was no comma. `MONEY_RE` now requires a comma group for the grouped form and otherwise takes the full digit run. The same pattern is used when a sum picks the amount nearest a fee name.
+1. **Thousands without a comma were truncated.** `extract_money("$1500")` and `extract_money("$1500.00")` returned `150.00`. `extract_money("$10000")` returned `100.00`. The pattern tried a 1–3 digit group before a bare digit run, so it stopped after three digits when there was no comma. The parser requires a separator group for the grouped form and otherwise takes the full digit run. The same pattern is used when a sum picks the amount nearest a fee name.
 
 2. **A fee clause contributed its balance threshold, and a repeated sentence was summed twice.** On text that only had the fee clauses, `plan_tools("Calculate the total of the fees.")` returned `35.00`, `12.00`, and `1500.00`. The `$1,500.00` is the balance that triggers the maintenance fee. Two copies of the same sentences (what the 80-character chunk overlap can produce) returned `94.00`. Keyword sums now take one amount per sentence, the amount nearest the category word, and skip a sentence already counted.
 
@@ -95,13 +95,37 @@ These notes describe the code in this repository. There is no ADR directory. Dec
 
 11. **The upload limit was applied after the whole body was read, and the error text ignored the setting.** `POST /documents` called `file.read()` with no size, then `ingest_pdf` compared the length to `max_upload_bytes` and always said `10 MB`. The handler now reads `limit + 1` bytes. The error reports the configured limit. A 32-byte limit rejects a longer `%PDF` body with HTTP 400 and does not add a document.
 
+12. **A named total used the wrong line, dropped repeated lines, and ignored the sign.** On a statement that lists `Overdraft service fee $35.00` before `Service fee $10.00` and `Overdraft fee $4.00`, `Calculate the total of the service fee and the overdraft fee.` returned `39.00`. The shorter name matched any line that contained those words, and the earliest dated line won. `Calculate the total of the ATM withdrawal and the ATM withdrawal fee.` returned no tool call, because the withdrawal phrase consumed both lines. Two `Payroll deposit` lines (`$1,000.00` and `$ 500.00`) also returned no tool call: only the first line was kept, and a sum needs two amounts. `($50.00)`, `-$35.00`, and `$35.00-` were read as positive; `$-35.00` and `$ 1,500.00` were skipped; `$1 500.00` and `$1\u00a0500.00` became `$1.00`. A name now matches only the label with those words. Every posting with that label is added, and a fee-schedule sentence is used only when no posting of that name exists. Parentheses and a minus glued to the amount subtract. A space after `$`, or a space used as a thousands separator, stays part of the number. The service-fee example totals `14.00`. The two payroll deposits total `1500.00`. One `Payroll deposit $1,000.00` plus `Payroll deposit reversal ($50.00)` totals `950.00`.
+
+13. **A cut posting was summed twice.** On a page longer than 700 characters, the window split `Overdraft fee $35.00 after the balance check...` into a shorter prefix and the full line. Both contain the word fee and `$35.00`, and they are not the same string, so a fee total came back `82.00` (`35 + 35 + 12`) instead of `47.00`. Multi-line text now breaks on line boundaries, and a line that is only a prefix of a longer copy is dropped from the sum.
+
+14. **A parenthetical memo hid the line name.** `09/03/2026 Overdraft fee (NSF) $35.00` did not match "overdraft fee", because `nsf` was an extra label token. The named sum was dropped. Text in parentheses or brackets is removed before the label is compared. `Overdraft service fee (NSF) $35.00` is still not the overdraft fee. With a service fee of `$10.00` on the next line, the total is `14.00` when the overdraft fee itself is `$4.00`.
+
+15. **"Prepayment" was treated as a payment.** `payment` was a substring. `Calculate the total of the payments.` on a rent payment of `$100.00`, an auto loan payment of `$50.00`, and a prepayment penalty of `$40.00` returned `190.00`. Category words now match as whole words (`fees` still matches `fee`). The payment total is `150.00`. `Calculate the prepayment penalty.` does not call the sum tool.
+
+16. **A zero-month term raised out of the graph.** `Term: 0 months` made `amortized_payment` raise `ValueError`, and `POST /ask` returned 500. `plan_tools` catches that and returns no tool call, so the graph refuses.
+
+17. **The APR was divided with binary float.** `The APR is 6.125%.` became annual rate `0.0612`. The monthly payment on `$10,000.00` for 60 months was `193.89`. Decimal division keeps `0.06125`, and the payment is `193.91`. `7.49%` is still `0.0749`, and the sample loan payment is still `368.61`.
+
+18. **The displayed principal was not the principal used.** `amortized_payment("100.005", "0.05", 12)` returned principal `100.00` because `f"{value:.2f}"` rounds half-even, while the formula used `100.005`. The principal is now quantized half-up to cents before the formula. The same call returns principal `100.01`, and the payment matches `amortized_payment("100.01", ...)`. `18400.00` is unchanged.
+
+19. **Grounding ignored a currency sign.** `Payroll deposit reversal ($50.00)` supported a draft that said `$50.00`, and a tool total of `-15.00` supported `Calculated total is $15.00`. Digit strings were compared after the minus was stripped. Signed forms are compared too. `($50.00)` and `-$50.00` support each other. `$50.00` does not. The composed reversal total `-$62.50` stays grounded.
+
+20. **One failed grade aborted the request.** `route` catches a provider exception and refuses. `grade` did not, so a single `complete_json` failure became a 500. That chunk is now treated as not relevant. If another chunk grades, the question still answers. If it was the only chunk, the reply is the not-found refusal.
+
+21. **`retrieval_k` was unused.** `retrieve` always asked for 4 chunks, or 6 on a risk route. The setting is now the fact-route limit. Risk asks for two more, so the default is still 4 and 6.
+
+22. **Words from a document the user did not ask about hid a sentence in the one they did.** Overlap drops a query token that never occurs in the corpus. The corpus was every loaded file. A bank note containing "damage" kept that token, and `Is flood damage covered?` scoped to a policy whose text is `Flood is excluded.` scored 0.67 and was refused. The vocabulary is now the documents in `doc_ids` when that list is set. The scoped question answers from the policy.
+
 ## Tests added
 
-`pytest` collected 33 tests after these changes (18 before). Each bug above has a regression in this list. The eval script was re-run and still printed 1.000 on every metric, above the floors, and exited 0.
+`pytest` collected 46 tests. Each bug above has a regression in this list. The eval script was re-run and still printed 1.000 on every metric, above the floors, and exited 0.
 
 | Test | Why it is there |
 | --- | --- |
 | `test_extract_money_keeps_thousands_without_commas` | `$1500`, `$1500.00`, and `$10000` must keep every digit. Comma forms and `$42.17` stay the same. |
+| `test_extract_money_keeps_sign_and_group_separators` | `($1,500.00)`, `-$35.00`, `$-35.00`, and `$35.00-` are negative. `$ 1,500.00`, `$1 500.00`, and a no-break space keep the full number. `(see $12.00)` and `$12.00 - $5.00` stay positive. |
+| `test_named_sum_matches_exact_lines_and_signed_amounts` | Similar names stay apart (`service fee` is `10.00`, not the earlier `Overdraft service fee`). Repeated payroll deposits total `1500.00`. `($50.00)` and `$-12.50` subtract. A bare posting is not added twice with its fee clause. |
 | `test_uncommaed_thousands_are_summed_in_full` | A named sum of `$1500.00` and `$20.00` is `1520.00`, so the tool path uses the fixed regex. |
 | `test_fee_total_ignores_balance_threshold_and_duplicate_lines` | Clause-only fee text sums to `47.00`, not `1547.00`. A duplicated chunk does not double the total. |
 | `test_sum_currency_rounds_each_addend_half_up` | `1.005 + 1.005` and `1.015 + 1.015` display addends that equal the total. |
@@ -116,6 +140,17 @@ These notes describe the code in this repository. There is no ADR directory. Dec
 | `test_blank_question_and_reingest` | A blank question raises `ValueError`. Ingesting a sample PDF again does not add a fifth document. |
 | `test_amortized_payment_rejects_a_non_positive_term` | `months=0` raises `ValueError`. |
 | `test_extract_pages_rejects_bytes_that_are_not_a_pdf` | Non-PDF bytes raise `PdfParseError`. |
+| `test_line_windows_do_not_sum_a_cut_posting_twice` | A page over 700 characters keeps the overdraft line intact and the fee total at `47.00`. A line longer than the window still splits and stays within the limit. |
+| `test_truncated_posting_is_not_added_twice` | A prefix of a fee line plus the full line sums to `47.00`, not `82.00`. |
+| `test_parenthetical_memo_does_not_rename_the_line` | `Overdraft fee (NSF) $4.00` plus `Service fee $10.00` is `14.00`. The longer `Overdraft service fee (NSF)` is not the overdraft fee. |
+| `test_prepayment_is_not_counted_as_a_payment` | Rent `$100.00` and auto loan `$50.00` total `150.00`. The `$40.00` prepayment penalty is not included. |
+| `test_zero_month_term_refuses_instead_of_raising` | `Term: 0 months` returns no tool call. |
+| `test_apr_is_converted_with_decimal` | `6.125%` is rate `0.06125` and payment `193.91`. |
+| `test_amortized_payment_rounds_principal_half_up` | Principal `100.005` is returned as `100.01`, and the payment matches that rounded principal. |
+| `test_grounding_rejects_a_flipped_sign` | `($50.00)` supports `-$50.00` and rejects `$50.00`. A tool total of `-15.00` rejects `$15.00`. |
+| `test_grader_failure_skips_the_chunk_instead_of_aborting` | The first grade call raises. The second chunk is kept. A lone failure refuses with `not_found`. |
+| `test_retrieval_k_is_passed_to_the_store` | `retrieval_k=2` searches with 2, and 4 on a risk route. The default stays 4 and 6. |
+| `test_scoped_question_ignores_vocabulary_from_other_documents` | "damage" lives only on the bank chunk. The policy-scoped flood question still answers `Flood is excluded.` |
 
 ## Simplifications
 
@@ -128,13 +163,12 @@ These notes describe the code in this repository. There is no ADR directory. Dec
 
 ## Not done
 
-- `Settings.retrieval_k` defaults to 4 and is never read. `retrieve` hardcodes `k=4`, or `k=6` when the route is `risk`.
 - `ingest_pdf` sets `synthetic=True` for every file, including uploads. `PgVectorStore` does not store the flag; rows read back from `documents` also default to true.
 - `PgVectorStore` has no test. CI does not start Postgres.
 - Injection coverage is the list in `INJECTION_PATTERNS`. A paraphrase of those phrases is not detected.
 - Log redaction does not walk nested dicts or lists.
 - `Sum the overdraft fee and the maintenance fee` (no `sum of`) is classified as `answer`, not `compute`. The extractive path copies sentences; it does not add them.
-- `payment` is matched as a substring, so a future question that only says `prepayment` can fall into the payment category if it is not handled as a named line.
+- `Calculate the prepayment penalty.` contains `calculate`, so it is routed to compute, but it does not match a named-sum phrase or a category word. The graph refuses. `Calculate the total of the prepayment penalty.` is the form that looks up that line.
 - The lexical rerank is not a cross-encoder. There is no OCR and no table parser. Chunks are the text pypdf returns.
 - `sum_currency([])` returns total `0.00`. Callers require at least two amounts before they invoke it.
 - Compose starts Streamlit after the API container is created, not after `/health` succeeds.
