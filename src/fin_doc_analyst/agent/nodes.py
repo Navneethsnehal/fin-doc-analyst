@@ -35,8 +35,13 @@ Store = Any
 LLM = Any
 
 
-def build_nodes(store: Store, llm: LLM) -> dict[str, Callable[[AgentState], dict[str, object]]]:
+def build_nodes(
+    store: Store,
+    llm: LLM,
+    retrieval_k: int = 4,
+) -> dict[str, Callable[[AgentState], dict[str, object]]]:
     log = get_logger("agent")
+    result_limit = retrieval_k if retrieval_k > 0 else 4
 
     def route(state: AgentState) -> dict[str, object]:
         question = state["question"]
@@ -66,7 +71,8 @@ def build_nodes(store: Store, llm: LLM) -> dict[str, Callable[[AgentState], dict
 
     def retrieve(state: AgentState) -> dict[str, object]:
         doc_ids = state.get("doc_ids") or None
-        k = 6 if state.get("route") == "risk" else 4
+        # Risk scans clauses that a short fact query would not surface.
+        k = result_limit + 2 if state.get("route") == "risk" else result_limit
         found = store.search(state["question"], k=k, doc_ids=doc_ids)
         retrieved = [item.chunk.model_dump() for item in found]
         log.info(
@@ -82,7 +88,7 @@ def build_nodes(store: Store, llm: LLM) -> dict[str, Callable[[AgentState], dict
     def grade(state: AgentState) -> dict[str, object]:
         kept: list[dict[str, object]] = []
         quarantined: list[dict[str, object]] = []
-        corpus = _corpus(store)
+        corpus = _corpus(store, state.get("doc_ids"))
         seen_ids: set[str] = set()
         candidates = list(state.get("retrieved") or [])
         # A poisoned document can be about the question and still miss the top-k
@@ -148,7 +154,7 @@ def build_nodes(store: Store, llm: LLM) -> dict[str, Callable[[AgentState], dict
             text, citations, refused = compose_tool_answer(state["question"], chunks, tool_results)
         elif getattr(llm, "provider", "fake") == "fake":
             text, citations, refused = extractive_answer(
-                state["question"], chunks, corpus_tokens=_corpus(store)
+                state["question"], chunks, corpus_tokens=_corpus(store, state.get("doc_ids"))
             )
         else:
             text, citations, refused = _llm_answer(llm, state["question"], chunks, tool_results)
@@ -240,17 +246,24 @@ def build_nodes(store: Store, llm: LLM) -> dict[str, Callable[[AgentState], dict
     }
 
 
-def _corpus(store: Store) -> set[str]:
-    return corpus_token_set(chunk.text for chunk in store.all_chunks())
+def _corpus(store: Store, doc_ids: list[str] | None = None) -> set[str]:
+    # Vocabulary outside the requested documents must not count. A word that
+    # appears only in another file would otherwise keep a token the scoped
+    # text never uses, and a sentence that is in the file falls under 0.75.
+    return corpus_token_set(chunk.text for chunk in store.all_chunks(doc_ids or None))
 
 
 def _is_relevant(llm: LLM, question: str, text: str, corpus: set[str]) -> bool:
     if getattr(llm, "provider", "fake") == "fake":
         return overlap_score(question, text, corpus_tokens=corpus) >= GRADE_MIN_SCORE
-    payload = llm.complete_json(
-        GRADE_SYSTEM,
-        f"QUESTION:\n{question}\nEXCERPT:\n{neutralize(text)}",
-    )
+    try:
+        payload = llm.complete_json(
+            GRADE_SYSTEM,
+            f"QUESTION:\n{question}\nEXCERPT:\n{neutralize(text)}",
+        )
+    except Exception as exc:  # noqa: BLE001 — one bad grade drops that chunk
+        get_logger("agent").info("node.grade.error", error=str(exc))
+        return False
     return coerce_bool(payload.get("relevant"))
 
 

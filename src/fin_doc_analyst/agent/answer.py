@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from decimal import Decimal
 
 from fin_doc_analyst.agent.tools import amortized_payment, sum_currency
 from fin_doc_analyst.schemas import Citation
@@ -101,10 +102,16 @@ def plan_tools(question: str, chunks: list[dict[str, object]]) -> list[dict[str,
         apr = _APR.search(blob)
         term = _TERM.search(blob)
         if principal and apr and term:
-            rate = f"{float(apr.group(1)) / 100:.4f}"
-            output = amortized_payment(
-                principal.group(1).replace(",", ""), rate, int(term.group(1))
-            )
+            # Decimal division. float(6.125) / 100 rounds to 0.0612 and the payment is off by cents.
+            rate = Decimal(apr.group(1)) / Decimal(100)
+            try:
+                output = amortized_payment(
+                    principal.group(1).replace(",", ""),
+                    format(rate, "f"),
+                    int(term.group(1)),
+                )
+            except (ValueError, ArithmeticError):
+                return []
             return [
                 {
                     "name": "amortized_payment",
@@ -211,9 +218,16 @@ def _named_sum_phrases(question: str) -> list[str]:
     return phrases
 
 
+_ASIDE = re.compile(r"\([^)]*\)|\[[^\]]*\]")
+
+
 def _label_tokens(text: str) -> list[str]:
-    """Content words of a line label, in order. Dates and amounts are dropped."""
-    return [token for token in query_tokens(text) if token.isalpha()]
+    """Content words of a line label, in order.
+
+    Dates and amounts are dropped. A parenthetical memo such as "(NSF)" is
+    not part of the line name, so "Overdraft fee (NSF)" is still "overdraft fee".
+    """
+    return [token for token in query_tokens(_ASIDE.sub(" ", text)) if token.isalpha()]
 
 
 def _amount_for_label(sentence: str, phrase: str) -> str | None:
@@ -264,6 +278,7 @@ def _lines_for_phrases(
                 continue
             seen.add(sentence)
             catalog.append(sentence)
+    catalog = _drop_truncated_copies(catalog)
     chosen: list[tuple[str, str]] = []
     used: set[str] = set()
     for phrase in phrases:
@@ -311,10 +326,14 @@ def _amount_near_phrase(sentence: str, phrase: str) -> str | None:
 _SUM_KEYWORDS = ("fee", "deposit", "withdrawal", "payment")
 
 
+def _mentions(text: str, keyword: str) -> bool:
+    """Whole-word category match. "prepayment" is not a payment; "fees" is a fee."""
+    return re.search(rf"\b{re.escape(keyword)}s?\b", text, re.I) is not None
+
+
 def _keyword_for(question: str) -> str:
-    lowered = question.lower()
     for keyword in _SUM_KEYWORDS:
-        if keyword in lowered:
+        if _mentions(question, keyword):
             return keyword
     return ""
 
@@ -346,11 +365,12 @@ def _lines_for_keyword(question: str, chunks: list[dict[str, object]]) -> list[t
                 continue
             if not extract_money(sentence):
                 continue
-            in_text = keyword in sentence.lower()
+            in_text = _mentions(sentence, keyword)
             if not in_text and not _section_matches(section, keyword):
                 continue
             seen.add(sentence)
             matched.append(sentence)
+    matched = _drop_truncated_copies(matched)
     dated = [sentence for sentence in matched if _DATE.search(sentence)]
     lines: list[tuple[str, str]] = []
     for sentence in dated or matched:
@@ -385,6 +405,19 @@ def support_sentences(
                 picked.append(sentence)
                 owners.append(chunk)
     return picked, owners
+
+
+def _drop_truncated_copies(lines: list[str]) -> list[str]:
+    """Drop a line that is only the cut-off head of a longer copy of itself.
+
+    A character-window overlap keeps both "…fee $35.00 after the" and the full
+    posting. They are not the same string, so sentence dedupe counted the fee twice.
+    """
+    return [
+        line
+        for line in lines
+        if not any(len(other) > len(line) and other.startswith(line) for other in lines)
+    ]
 
 
 def _source_sentences(question: str, chunks: list[dict[str, object]]) -> set[str]:

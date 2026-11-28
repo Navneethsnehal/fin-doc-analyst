@@ -2,8 +2,9 @@ from pathlib import Path
 
 import pytest
 
+from fin_doc_analyst.agent.answer import plan_tools
 from fin_doc_analyst.agent.tools import amortized_payment, sum_currency
-from fin_doc_analyst.ingestion.chunker import chunk_pages
+from fin_doc_analyst.ingestion.chunker import chunk_pages, split_text
 from fin_doc_analyst.ingestion.pdf import PdfParseError, extract_pages
 from fin_doc_analyst.retrieval.embeddings import HashEmbedder
 from fin_doc_analyst.retrieval.memory import MemoryStore
@@ -57,6 +58,57 @@ def test_extract_money_keeps_sign_and_group_separators() -> None:
     assert extract_money("(see $12.00)") == ["12.00"]
     assert extract_money("$12.00 - $5.00") == ["12.00", "5.00"]
     assert extract_money("fee of ($12.00) below $1,500.00") == ["-12.00", "1500.00"]
+
+
+def test_amortized_payment_rounds_principal_half_up() -> None:
+    """100.005 was labeled 100.00 by half-even formatting while the formula used 100.005."""
+    result = amortized_payment("100.005", "0.05", 12)
+    assert result["principal"] == "100.01"
+    assert result["monthly_payment"] == amortized_payment("100.01", "0.05", 12)["monthly_payment"]
+    assert amortized_payment("18400.00", "0.0749", 60)["monthly_payment"] == "368.61"
+
+
+def test_line_windows_do_not_sum_a_cut_posting_twice() -> None:
+    """A 700-character window used to cut a fee line, then add the fragment and the full line."""
+    lines = [
+        f"09/{(i % 28) + 1:02d}/2026 Grocery purchase at market stall {i:02d} $11.00"
+        for i in range(12)
+    ]
+    fee = (
+        "09/20/2026 Reviewed posting Overdraft fee $35.00 after the balance check and a second note"
+    )
+    lines.append(fee)
+    lines.append("09/21/2026 Monthly maintenance fee $12.00")
+    text = "\n".join(lines)
+    assert len(text) > 700
+    chunks = chunk_pages("statement", "statement.pdf", [(1, text)])
+    assert len(chunks) > 1
+    for chunk in chunks:
+        assert len(chunk.text) <= 700
+        for line in chunk.text.splitlines():
+            if "$35.00" in line:
+                assert line == fee
+    summed = plan_tools(
+        "Calculate the total of the fees.",
+        [{"text": chunk.text, "section": chunk.section} for chunk in chunks],
+    )
+    assert summed[0]["output"]["amounts"] == ["35.00", "12.00"]
+    assert summed[0]["output"]["total"] == "47.00"
+
+    pieces = split_text(text, max_chars=200, overlap=40)
+    assert len(pieces) > 1
+    assert all(len(piece) <= 200 for piece in pieces)
+    joined = "\n".join(pieces)
+    for line in lines:
+        assert line in joined
+
+    long_line = " ".join(f"word{i}" for i in range(80))
+    assert len(long_line) > 100
+    broken = split_text(long_line, max_chars=100, overlap=20)
+    assert len(broken) > 1
+    assert all(len(piece) <= 100 for piece in broken)
+    assert long_line.startswith(broken[0])
+    assert long_line.endswith(broken[-1])
 
 
 def test_amortized_payment_rejects_a_non_positive_term() -> None:

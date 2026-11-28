@@ -22,7 +22,7 @@ class AnalystService:
         self.settings = settings
         self.store = store
         self.llm = llm
-        self.graph = build_graph(store, llm)
+        self.graph = build_graph(store, llm, retrieval_k=settings.retrieval_k)
         configure_logging(settings.log_level)
         configure_tracing(settings)
         self._log = get_logger("service")

@@ -2,6 +2,8 @@
 
 Page-bounded chunks keep a citation honest: the page number on a chunk is the
 page the text was extracted from, not an estimate after a sliding window.
+A window breaks on lines. A character overlap used to cut a posting in half,
+and the truncated copy was summed again with the full line.
 """
 
 from __future__ import annotations
@@ -21,12 +23,8 @@ def is_heading(line: str) -> str | None:
     return title[:80] or None
 
 
-def split_text(text: str, max_chars: int = 700, overlap: int = 80) -> list[str]:
-    text = text.strip()
-    if not text:
-        return []
-    if len(text) <= max_chars:
-        return [text]
+def _split_on_spaces(text: str, max_chars: int, overlap: int) -> list[str]:
+    """Split one line that is itself longer than the window."""
     pieces: list[str] = []
     start = 0
     while start < len(text):
@@ -41,6 +39,50 @@ def split_text(text: str, max_chars: int = 700, overlap: int = 80) -> list[str]:
         if end >= len(text):
             break
         start = max(end - overlap, start + 1)
+    return pieces
+
+
+def _overlap_tail(lines: list[str], overlap: int) -> list[str]:
+    """Whole lines from the end of a window, within the overlap budget."""
+    kept: list[str] = []
+    size = 0
+    for line in reversed(lines):
+        extra = len(line) if not kept else len(line) + 1
+        if extra > overlap or (kept and size + extra > overlap):
+            break
+        kept.append(line)
+        size += extra
+    kept.reverse()
+    return kept
+
+
+def split_text(text: str, max_chars: int = 700, overlap: int = 80) -> list[str]:
+    text = text.strip()
+    if not text:
+        return []
+    if len(text) <= max_chars:
+        return [text]
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if len(lines) <= 1:
+        return _split_on_spaces(text, max_chars, overlap)
+
+    pieces: list[str] = []
+    current: list[str] = []
+    for line in lines:
+        if len(line) > max_chars:
+            if current:
+                pieces.append("\n".join(current))
+                current = []
+            pieces.extend(_split_on_spaces(line, max_chars, overlap))
+            continue
+        if current and len("\n".join(current)) + 1 + len(line) > max_chars:
+            pieces.append("\n".join(current))
+            current = _overlap_tail(current, overlap)
+            if current and len("\n".join(current)) + 1 + len(line) > max_chars:
+                current = []
+        current.append(line)
+    if current:
+        pieces.append("\n".join(current))
     return pieces
 
 

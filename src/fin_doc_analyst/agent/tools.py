@@ -20,7 +20,11 @@ def sum_currency(amounts: list[str]) -> dict[str, object]:
 
 
 def amortized_payment(principal: str, annual_rate: str, months: int) -> dict[str, object]:
-    """Standard fully amortizing monthly payment, rounded half-up to cents."""
+    """Standard fully amortizing monthly payment, rounded half-up to cents.
+
+    The principal is rounded half-up to cents before the formula. The returned
+    principal is the value the payment was computed from.
+    """
     principal_value = Decimal(str(principal))
     rate = Decimal(str(annual_rate))
     count = int(months)
@@ -28,6 +32,9 @@ def amortized_payment(principal: str, annual_rate: str, months: int) -> dict[str
         raise ValueError("months must be positive")
     if principal_value < 0 or rate < 0:
         raise ValueError("principal and rate must be non-negative")
+    # Round the principal first. Formatting it half-even after the formula
+    # used to label 100.005 as 100.00 while the payment used 100.005.
+    principal_value = money(principal_value)
     if rate == 0:
         payment = money(principal_value / Decimal(count))
     else:

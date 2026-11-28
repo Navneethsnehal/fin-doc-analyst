@@ -60,3 +60,16 @@ def test_grounding_accepts_supported_numbers_and_rejects_invented_ones() -> None
     assert not is_grounded("Ending balance: $9,999.00", context)
     tools = [{"output": {"total": "47.00"}}]
     assert is_grounded("Calculated total is $47.00.", [], tools)
+
+
+def test_grounding_rejects_a_flipped_sign() -> None:
+    """A reversal written as a positive amount used to pass because only digits were compared."""
+    context = ["09/18/2026 Payroll deposit reversal ($50.00)"]
+    assert is_grounded("Payroll deposit reversal ($50.00).", context)
+    assert is_grounded("Payroll deposit reversal -$50.00.", context)
+    assert not is_grounded("Payroll deposit reversal $50.00.", context)
+    tool = [{"output": {"amounts": ["35.00", "-50.00"], "total": "-15.00"}}]
+    supported = "Calculated total is -$15.00 using amounts $35.00, -$50.00."
+    assert is_grounded(supported, ["Overdraft fee $35.00"], tool)
+    flipped = "Calculated total is $15.00 using amounts $35.00, $50.00."
+    assert not is_grounded(flipped, ["Overdraft fee $35.00"], tool)

@@ -10,8 +10,8 @@ from fin_doc_analyst.agent.nodes import build_nodes
 from fin_doc_analyst.agent.state import AgentState
 
 
-def build_graph(store: Any, llm: Any) -> Any:
-    nodes = build_nodes(store, llm)
+def build_graph(store: Any, llm: Any, retrieval_k: int = 4) -> Any:
+    nodes = build_nodes(store, llm, retrieval_k=retrieval_k)
     graph = StateGraph(AgentState)
     for name, node in nodes.items():
         graph.add_node(name, node)
