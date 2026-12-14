@@ -109,6 +109,33 @@ def test_line_windows_do_not_sum_a_cut_posting_twice() -> None:
     assert all(len(piece) <= 100 for piece in broken)
     assert long_line.startswith(broken[0])
     assert long_line.endswith(broken[-1])
+    # No currency in the tail, so the next piece still repeats it.
+    assert broken[1].startswith(broken[0][-20:].lstrip())
+
+
+def test_space_split_overlap_does_not_sum_a_fee_twice() -> None:
+    """A fee in the repeated tail of one long line used to be added twice.
+
+    The second piece is neither the same string nor a prefix of the first, so
+    sentence dedupe kept both. Maintenance $12.00 plus overdraft $35.00 came
+    back as $82.00.
+    """
+    head = "Monthly maintenance fee $12.00. "
+    fee = "Overdraft fee $35.00"
+    tail = " The fee applies after the posted balance is checked and the notice is sent."
+    line = head + ("term " * 115) + fee + tail
+    assert len(line) > 700
+    pieces = split_text(line, max_chars=700, overlap=80)
+    assert len(pieces) > 1
+    assert all(len(piece) <= 700 for piece in pieces)
+    assert sum(piece.count("$35.00") for piece in pieces) == 1
+    chunks = chunk_pages("statement", "statement.pdf", [(1, line)])
+    summed = plan_tools(
+        "Calculate the total of the fees.",
+        [{"text": chunk.text, "section": chunk.section} for chunk in chunks],
+    )
+    assert summed[0]["output"]["amounts"] == ["12.00", "35.00"]
+    assert summed[0]["output"]["total"] == "47.00"
 
 
 def test_amortized_payment_rejects_a_non_positive_term() -> None:

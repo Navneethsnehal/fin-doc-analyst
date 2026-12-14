@@ -12,7 +12,7 @@ These notes describe the code in this repository. There is no ADR directory. Dec
 | `src/fin_doc_analyst/textutil.py` | Tokenizer, light suffix stemmer, synonym expansion, sentence split, currency regex, and the overlap score used by grading and the fake provider. |
 | `src/fin_doc_analyst/logging_config.py` | structlog JSON logs. A processor runs `redact` on top-level string fields. |
 | `src/fin_doc_analyst/ingestion/pdf.py` | pypdf text extraction, one string per page, 1-based page numbers. Any pypdf failure becomes `PdfParseError`. |
-| `src/fin_doc_analyst/ingestion/chunker.py` | Splits each page at `Section:` headings, then into pieces of at most 700 characters. Multi-line text breaks on lines. The overlap repeats whole lines (budget 80 characters). A single line longer than the window splits on spaces. Chunks do not cross pages. |
+| `src/fin_doc_analyst/ingestion/chunker.py` | Splits each page at `Section:` headings, then into pieces of at most 700 characters. Multi-line text breaks on lines. The overlap repeats whole lines (budget 80 characters). A single line longer than the window splits on spaces. If the repeated tail contains a currency amount, that tail is not repeated. Chunks do not cross pages. |
 | `src/fin_doc_analyst/ingestion/pipeline.py` | Builds a `doc_id` from the filename and returns `DocumentInfo` plus chunks. `synthetic` is set true here for every file this function ingests. |
 | `src/fin_doc_analyst/retrieval/embeddings.py` | `HashEmbedder` (default), `OpenAIEmbedder`, `OllamaEmbedder`. Query and document vectors are the same function for the hash and Ollama embedders. |
 | `src/fin_doc_analyst/retrieval/hybrid.py` | BM25 plus dense scores, reciprocal rank fusion (`k = 60`), then a lexical rerank. The rerank keeps items at least 0.55 times the best score, capped by the requested `k`. |
@@ -51,7 +51,7 @@ These notes describe the code in this repository. There is no ADR directory. Dec
 
 ## Decisions and tradeoffs
 
-**Page-bounded chunks.** `chunk_pages` never joins two pages. The page on a citation is the page index from pypdf. A page longer than 700 characters breaks on line boundaries. The 80-character overlap repeats whole lines, so a posting is not cut in half. A single line longer than the window still splits on spaces. Sums dedupe identical sentences, and they also drop a line that is only a truncated prefix of a longer copy. Retrieval can still return both copies of an identical line; the rerank may keep only one.
+**Page-bounded chunks.** `chunk_pages` never joins two pages. The page on a citation is the page index from pypdf. A page longer than 700 characters breaks on line boundaries. The 80-character overlap repeats whole lines, so a posting is not cut in half. A single line longer than the window still splits on spaces. The repeated tail of that split is omitted when it contains a currency amount, because the next piece is not an identical sentence and the sum would add the fee twice. Sums dedupe identical sentences, and they also drop a line that is only a truncated prefix of a longer copy. Retrieval can still return both copies of an identical line; the rerank may keep only one.
 
 **Hybrid search without a cross-encoder.** BM25 is there for exact tokens such as fee names. The hash embedder is there so a paraphrase can still share buckets with a synonym-expanded query. Reciprocal rank fusion merges the two rankings. The rerank is a weighted lexical overlap plus the fused score (`0.62` lexical, `0.38` normalized fusion, `0.12` if every query token is in the passage). CI does not download a model. Paraphrases outside `SYNONYMS` in `textutil.py` depend on token overlap.
 
@@ -117,9 +117,11 @@ These notes describe the code in this repository. There is no ADR directory. Dec
 
 22. **Words from a document the user did not ask about hid a sentence in the one they did.** Overlap drops a query token that never occurs in the corpus. The corpus was every loaded file. A bank note containing "damage" kept that token, and `Is flood damage covered?` scoped to a policy whose text is `Flood is excluded.` scored 0.67 and was refused. The vocabulary is now the documents in `doc_ids` when that list is set. The scoped question answers from the policy.
 
+23. **A fee in the tail of one long line was summed twice.** A line longer than 700 characters splits on spaces, and the next piece repeats the last 80 characters. `Monthly maintenance fee $12.00` plus `Overdraft fee $35.00` sitting in that tail came back `82.00` (`12 + 35 + 35`). The second copy is not the same sentence and is not a prefix, so the existing dedupe kept it. The repeated tail is now omitted when it contains a currency amount. The same line totals `47.00`. A long line with no currency still repeats its tail.
+
 ## Tests added
 
-`pytest` collected 46 tests. Each bug above has a regression in this list. The eval script was re-run and still printed 1.000 on every metric, above the floors, and exited 0.
+`pytest` collected 47 tests. Each bug above has a regression in this list. The eval script was re-run and still printed 1.000 on every metric, above the floors, and exited 0.
 
 | Test | Why it is there |
 | --- | --- |
@@ -141,6 +143,7 @@ These notes describe the code in this repository. There is no ADR directory. Dec
 | `test_amortized_payment_rejects_a_non_positive_term` | `months=0` raises `ValueError`. |
 | `test_extract_pages_rejects_bytes_that_are_not_a_pdf` | Non-PDF bytes raise `PdfParseError`. |
 | `test_line_windows_do_not_sum_a_cut_posting_twice` | A page over 700 characters keeps the overdraft line intact and the fee total at `47.00`. A line longer than the window still splits and stays within the limit. |
+| `test_space_split_overlap_does_not_sum_a_fee_twice` | `Overdraft fee $35.00` in the repeated tail of one long line is counted once. With the maintenance fee the total is `47.00`, not `82.00`. |
 | `test_truncated_posting_is_not_added_twice` | A prefix of a fee line plus the full line sums to `47.00`, not `82.00`. |
 | `test_parenthetical_memo_does_not_rename_the_line` | `Overdraft fee (NSF) $4.00` plus `Service fee $10.00` is `14.00`. The longer `Overdraft service fee (NSF)` is not the overdraft fee. |
 | `test_prepayment_is_not_counted_as_a_payment` | Rent `$100.00` and auto loan `$50.00` total `150.00`. The `$40.00` prepayment penalty is not included. |
