@@ -11,6 +11,7 @@ from __future__ import annotations
 import re
 
 from fin_doc_analyst.schemas import Chunk
+from fin_doc_analyst.textutil import find_money
 
 _HEADING = re.compile(r"^section:\s*(.+)$", re.I)
 
@@ -24,7 +25,13 @@ def is_heading(line: str) -> str | None:
 
 
 def _split_on_spaces(text: str, max_chars: int, overlap: int) -> list[str]:
-    """Split one line that is itself longer than the window."""
+    """Split one line that is itself longer than the window.
+
+    Whole-line overlap repeats an identical sentence, which a sum counts once.
+    The tail of a space-split window is a different string. When that tail
+    holds a currency amount, the next piece would add the same fee again, so
+    the repeated region is dropped.
+    """
     pieces: list[str] = []
     start = 0
     while start < len(text):
@@ -38,7 +45,10 @@ def _split_on_spaces(text: str, max_chars: int, overlap: int) -> list[str]:
             pieces.append(piece)
         if end >= len(text):
             break
-        start = max(end - overlap, start + 1)
+        next_start = max(end - overlap, start + 1)
+        if find_money(text[next_start:end]):
+            next_start = end
+        start = max(next_start, start + 1)
     return pieces
 
 
